@@ -596,23 +596,20 @@ def _step_timing_log_dir() -> str | None:
     Priority:
       1. An explicit ``VLLM_STEP_TIMING_LOG_DIR`` always wins.
       2. Otherwise, when step timing is enabled (``VLLM_LOG_STEP_TIMINGS=1``),
-         default to a new ``vllm_step_timings_<timestamp>`` folder under the
-         current working directory so dumps don't interleave on stdout by
-         default. The resolved path is pinned back into the environment so
-         every rank/subprocess shares one folder instead of each computing a
-         different timestamp.
+         default to a fixed ``vllm_step_timings`` folder under the current
+         working directory so dumps don't interleave on stdout by default.
+         A fixed name (not a per-process timestamp) is used so every rank,
+         subprocess, and node agrees on one folder; separate processes can't
+         otherwise agree on a timestamp, and cross-node clocks may skew. For
+         per-run separation, set ``VLLM_STEP_TIMING_LOG_DIR`` explicitly (e.g.
+         keyed on a job id in the launcher).
       3. Else ``None`` (stdout logging, unchanged behavior).
     """
     explicit = os.getenv("VLLM_STEP_TIMING_LOG_DIR")
     if explicit:
         return explicit
     if os.getenv("VLLM_LOG_STEP_TIMINGS", "0") == "1":
-        from datetime import datetime
-
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        default = os.path.join(os.getcwd(), f"vllm_step_timings_{timestamp}")
-        os.environ["VLLM_STEP_TIMING_LOG_DIR"] = default
-        return default
+        return os.path.join(os.getcwd(), "vllm_step_timings")
     return None
 
 

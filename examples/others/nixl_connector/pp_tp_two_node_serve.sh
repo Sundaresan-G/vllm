@@ -37,6 +37,11 @@ NUM_PROMPTS=${NUM_PROMPTS:-3}
 PP=${PP:-2}
 TP=${TP:-8}
 
+# Client concurrency for `vllm bench serve`. To keep a PP pipeline full you
+# need at least PP independent requests in flight (one per stage), so default
+# to PP. Raise for throughput; set 1 to force the single-request bubble.
+MAX_CONCURRENCY=${MAX_CONCURRENCY:-$PP}
+
 # Nodes actually used by this topology. Each node holds one PP stage's TP ranks,
 # so only PP of the allocated nodes participate. Smaller topologies (e.g.
 # PP=1 TP=1) use a single node; the rest idle until the job is torn down.
@@ -98,7 +103,7 @@ if [[ -z "${PP_UNDER_SRUN:-}" ]]; then
     if [[ "$RESIZE_ALLOC" == "1" && -z "${PP_RESIZED:-}" \
           && "${SLURM_NNODES:-$NNODES_USED}" -gt "$NNODES_USED" ]]; then
         export PP TP NNODES_USED MODEL INPUT_LEN OUTPUT_LEN NUM_PROMPTS
-        export CPU_OFFLOAD_GB CPU_OFFLOAD_PARAMS DUMMY_WEIGHTS NUM_LAYERS
+        export MAX_CONCURRENCY CPU_OFFLOAD_GB CPU_OFFLOAD_PARAMS DUMMY_WEIGHTS NUM_LAYERS
         export USE_PROFILER GPU_ENV CONDA_BASE SCRIPT_DIR PP_RESIZED=1
         echo "[launcher] allocation=${SLURM_NNODES} nodes but topology needs" \
              "${NNODES_USED} (PP=${PP}); resubmitting with --nodes=${NNODES_USED}"
@@ -240,12 +245,24 @@ fi
 export CCL_ATL_TRANSPORT=${CCL_ATL_TRANSPORT:-ofi}
 export FI_PROVIDER=${FI_PROVIDER:-tcp}
 
+# When step timing is on, pin one shared dump folder for the whole job keyed on
+# the SLURM job id. Every rank on both nodes writes per-rank files into this
+# single folder (shared NFS cwd), so a later merge_timings run reads one dir.
+# Without this, each independent process tree would pick its own default and
+# the files would scatter across folders.
+STEP_TIMING_ENV=""
+if [[ "${VLLM_LOG_STEP_TIMINGS:-0}" == "1" ]]; then
+    STEP_TIMING_DIR=${VLLM_STEP_TIMING_LOG_DIR:-"${SCRIPT_DIR}/vllm_step_timings_${SLURM_JOB_ID}"}
+    STEP_TIMING_ENV="VLLM_STEP_TIMING_LOG_DIR=${STEP_TIMING_DIR}"
+fi
+
 # Per-command env shared by the head and worker `vllm serve` invocations. The
 # per-node affinity vars (set above) are expanded now; the result is spliced in
 # as a command prefix inside each setsid block.
 COMMON_SERVE_ENV="VLLM_XPU_MOE_GATHER_OFFLOAD=${VLLM_XPU_MOE_GATHER_OFFLOAD:-1} \
 ZE_ENABLE_PCI_ID_DEVICE_ORDER=${ZE_ENABLE_PCI_ID_DEVICE_ORDER:-1} \
 VLLM_LOG_STEP_TIMINGS=${VLLM_LOG_STEP_TIMINGS:-0} \
+${STEP_TIMING_ENV} \
 VLLM_XPU_ENABLE_XPU_GRAPH=${VLLM_XPU_ENABLE_XPU_GRAPH:-1} \
 TRITON_DEFAULT_BACKEND=intel \
 ${ZE_AFFINITY_ENV} \
@@ -354,7 +371,7 @@ head_main() {
         --model $MODEL --trust-remote-code \
         --dataset-name random --random-input-len $INPUT_LEN \
         --random-output-len $OUTPUT_LEN \
-        --num-prompts $NUM_PROMPTS --max-concurrency 1 ${PROFILE_BENCH_ARG} \
+        --num-prompts $NUM_PROMPTS --max-concurrency $MAX_CONCURRENCY ${PROFILE_BENCH_ARG} \
         2>&1 | tee benchmark_pp${PP}_tp${TP}.log
 
     cleanup success
