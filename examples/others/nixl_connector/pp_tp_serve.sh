@@ -5,8 +5,8 @@
 
 # ===========================================================================
 # Unified single/multi-node PP+TP online serving + benchmark for Kimi-K3 on
-# XPU. Replaces pure_gpu_trial.sh (single node) and pp_tp_two_node_serve.sh
-# (two node) with one script that sizes the allocation from PP.
+# XPU. Covers single-node (PP=1) and multi-node runs; sizes the allocation
+# from PP.
 #
 # LAUNCH WITH bash (NOT sbatch). The script computes the node count from PP and
 # submits itself via sbatch:
@@ -106,8 +106,11 @@ _FORWARD_ENV=(
     CPU_OFFLOAD_GB CPU_OFFLOAD_PARAMS DUMMY_WEIGHTS NUM_LAYERS
     USE_PROFILER PROFILER_DIR PROFILER_CONFIG_JSON
     MEM_WATCH MEM_WATCH_INTERVAL USE_NVTOP
-    GPU_ENV CONDA_BASE SCRIPT_DIR GPU_SCHEME PER_WORKER_ZE_AFFINITY
-    PINNED_MAX_ROUND_MB CCL_ATL_TRANSPORT FI_PROVIDER
+    GPU_ENV CONDA_BASE SCRIPT_DIR GPU_SCHEME
+    PINNED_MAX_ROUND_MB
+    CCL_ATL_HMEM CCL_WORKER_AFFINITY CCL_OFI_DOMAIN_NAMES
+    CCL_SYCL_ENABLE_DIRECT_GPU_RDMA CCL_SYCL_ENABLE_PIPELINE_GPU_RDMA
+    CCL_SYCL_PIPELINE_GPU_RDMA
     VLLM_LOG_STEP_TIMINGS VLLM_STEP_TIMING_LOG_DIR
     VLLM_XPU_MOE_GATHER_OFFLOAD VLLM_XPU_ENABLE_XPU_GRAPH VLLM_LOGGING_LEVEL
     MASTER_PORT
@@ -171,7 +174,6 @@ numactl -H | grep -E 'node [0-9]+ (size|free)'
 #   interleave - round-robin across NUMA nodes.
 # ---------------------------------------------------------------------------
 ZE_AFFINITY_ENV=""
-PER_WORKER_ZE_ENV=""
 NUMA_BIND_SERVE_ARGS=""
 GPU_SCHEME=${GPU_SCHEME:-linear}
 if [[ -n "$GPU_SCHEME" ]]; then
@@ -241,11 +243,9 @@ if [[ -n "$GPU_SCHEME" ]]; then
         echo "${mask_ids[*]}"
     )
     ZE_AFFINITY_ENV="ZE_AFFINITY_MASK=${ze_mask}"
+    # numactl --cpunodebind/--membind per worker; the NEO driver places
+    # pinned/USM-host memory on the bound node.
     NUMA_BIND_SERVE_ARGS="--numa-bind --numa-bind-nodes ${node_list[*]}"
-    PER_WORKER_ZE_AFFINITY=${PER_WORKER_ZE_AFFINITY:-1}
-    if [[ "$PER_WORKER_ZE_AFFINITY" == "1" ]]; then
-        PER_WORKER_ZE_ENV="VLLM_XPU_PER_WORKER_ZE_AFFINITY=1"
-    fi
 fi
 
 export VLLM_LOGGING_LEVEL=${VLLM_LOGGING_LEVEL:-DEBUG}
@@ -257,10 +257,29 @@ if [[ "$PINNED_MAX_ROUND_MB" != "max" ]]; then
     export PYTORCH_ALLOC_CONF="pinned_max_round_threshold_mb:${PINNED_MAX_ROUND_MB}"
 fi
 
-# oneCCL cross-node transport. CCL_ATL_TRANSPORT accepts only ofi|mpi; for
-# TCP/sockets use ofi + FI_PROVIDER=tcp. Only relevant for PP>1.
-export CCL_ATL_TRANSPORT=${CCL_ATL_TRANSPORT:-ofi}
-export FI_PROVIDER=${FI_PROVIDER:-tcp}
+# oneCCL comm env. The stack (oneCCL 2022.3 src build, libfabric
+# ~/opt/libfabric-main-afibfix-ze-2026.0) and the transport defaults (ofi,
+# FI_PROVIDER=verbs;ofi_rxm, GPU-direct RDMA) come from the conda env's
+# activate.d/xpu-vars.activate.sh. Only the per-rank layout is set here:
+#   - local coords: CCL_PROCESS_LAUNCHER=torchrun reads LOCAL_RANK (set per
+#     worker by xpu_worker) and LOCAL_WORLD_SIZE (= TP GPUs per node; vLLM
+#     would default it to the whole world).
+#   - NIC: CCL_OFI_DOMAIN_NAMES is indexed by local rank, so the rank on GPU g
+#     uses mlx5_<g/2>. Set on one node too: with CCL_SYCL_P2P_LEVEL=numa,
+#     cross-NUMA peers go through scale-out. vLLM has no XPU hook to set
+#     FI_VERBS_DEVICE_NAME per worker.
+#   - CCL worker thread on the core above each rank's (g<4: 2+4g, else
+#     62+4(g-4)).
+CCL_LAYOUT_ENV="CCL_PROCESS_LAUNCHER=torchrun LOCAL_WORLD_SIZE=${TP}"
+_ccl_wrk=(); _ccl_nic=()
+for ((r = 0; r < TP; r++)); do
+    g=${mask_ids[r]:-$r}
+    c=$(( g < 4 ? 2 + 4 * g : 62 + 4 * (g - 4) ))
+    _ccl_wrk+=("$((c + 1))")
+    _ccl_nic+=("mlx5_$((g / 2))")
+done
+export CCL_WORKER_AFFINITY=${CCL_WORKER_AFFINITY:-$(IFS=,; echo "${_ccl_wrk[*]}")}
+export CCL_OFI_DOMAIN_NAMES=${CCL_OFI_DOMAIN_NAMES:-$(IFS=,; echo "${_ccl_nic[*]}")}
 
 # When step timing is on, pin one shared dump folder for the whole job keyed on
 # the SLURM job id so every rank on every node writes per-rank files into one
@@ -287,8 +306,8 @@ VLLM_LOG_STEP_TIMINGS=${VLLM_LOG_STEP_TIMINGS:-0} \
 ${STEP_TIMING_ENV} \
 VLLM_XPU_ENABLE_XPU_GRAPH=${VLLM_XPU_ENABLE_XPU_GRAPH:-1} \
 TRITON_DEFAULT_BACKEND=intel \
-${ZE_AFFINITY_ENV} \
-${PER_WORKER_ZE_ENV}"
+${CCL_LAYOUT_ENV} \
+${ZE_AFFINITY_ENV}"
 
 # Physical-node tag so interleaved srun stdout from every node is
 # distinguishable. The bare NUMA labels (node0/node1) and GPU indices repeat on
@@ -515,6 +534,8 @@ worker_main() {
 
 main() {
     cd "$SCRIPT_DIR"
+    # A submit shell may carry an old oneCCL/SYCL preload or a per-rank NIC.
+    unset LD_PRELOAD FI_VERBS_DEVICE_NAME
     source "$CONDA_BASE/etc/profile.d/conda.sh"
     conda activate "$GPU_ENV"
 
