@@ -956,8 +956,8 @@ class MessageQueue:
         # Determine node co-location via shared-memory probing instead of a
         # device_count()-based heuristic. The latter breaks when a worker's
         # visible device count differs from the node-local world size (e.g.
-        # XPU with VLLM_XPU_PER_WORKER_ZE_AFFINITY=1 exposes a single device
-        # per worker), which would wrongly mark same-node writers as remote and
+        # a per-worker single-device ZE_AFFINITY_MASK / CUDA_VISIBLE_DEVICES),
+        # which would wrongly mark same-node writers as remote and
         # leave their response queues unset. This mirrors the writer-side
         # create_from_process_group, which also uses in_the_same_node_as.
         global_ranks = dist.get_process_group_ranks(pg)

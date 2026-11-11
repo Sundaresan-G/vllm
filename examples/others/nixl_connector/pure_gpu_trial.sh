@@ -83,7 +83,6 @@ fi
 # ---------------------------------------------------------------------------
 ZE_AFFINITY_ENV=""
 NUMACTL_PREFIX=""
-PER_WORKER_ZE_ENV=""
 NUMA_BIND_SERVE_ARGS=""
 # ---------------------------------------------------------------------------
 # Generalized multi-GPU NUMA placement. Set GPU_SCHEME to map the TP ranks onto
@@ -98,9 +97,8 @@ NUMA_BIND_SERVE_ARGS=""
 #
 # The visible-device order (ZE_AFFINITY_MASK) follows the chosen order, and
 # --numa-bind-nodes carries the matching per-rank node so each worker's CPU +
-# host memory bind to its GPU's node. PER_WORKER_ZE_AFFINITY=1 (default) also
-# gives each worker a single-GPU ZE_AFFINITY_MASK so its pinned/USM-host buffers
-# land on its own node instead of node0. Unset GPU_SCHEME to disable.
+# host memory (incl. pinned/USM-host buffers, honored by the NEO driver) bind to
+# its GPU's node. Unset GPU_SCHEME to disable.
 #
 # Example: GPU_SCHEME=interleave TP=8 NUM_LAYERS=6 sbatch pure_gpu_trial.sh
 GPU_SCHEME=${GPU_SCHEME:-linear}
@@ -178,12 +176,6 @@ if [[ -n "$GPU_SCHEME" ]]; then
     # --numa-bind-nodes carries the matching per-rank node.
     ZE_AFFINITY_ENV="ZE_AFFINITY_MASK=${ze_mask}"
     NUMA_BIND_SERVE_ARGS="--numa-bind --numa-bind-nodes ${node_list[*]}"
-    # Give each worker a single-GPU ZE_AFFINITY_MASK so Level-Zero device 0 in
-    # the child == its local GPU, keeping pinned/USM-host memory on its node.
-    PER_WORKER_ZE_AFFINITY=${PER_WORKER_ZE_AFFINITY:-1}
-    if [[ "$PER_WORKER_ZE_AFFINITY" == "1" ]]; then
-        PER_WORKER_ZE_ENV="VLLM_XPU_PER_WORKER_ZE_AFFINITY=1"
-    fi
 fi
 
 GPU_ENV="vllm_0.28.1rc0+kimi_xpu"
@@ -230,8 +222,7 @@ ZE_ENABLE_PCI_ID_DEVICE_ORDER=${ZE_ENABLE_PCI_ID_DEVICE_ORDER:-1} \
 VLLM_LOG_STEP_TIMINGS=${VLLM_LOG_STEP_TIMINGS:-0} \
 VLLM_XPU_ENABLE_XPU_GRAPH=${VLLM_XPU_ENABLE_XPU_GRAPH:-1} \
 TRITON_DEFAULT_BACKEND=${TRITON_DEFAULT_BACKEND:-intel} \
-${ZE_AFFINITY_ENV} \
-${PER_WORKER_ZE_ENV}"
+${ZE_AFFINITY_ENV}"
 
 # Logging helper — prints [file:line func()] message to stderr
 log() {
