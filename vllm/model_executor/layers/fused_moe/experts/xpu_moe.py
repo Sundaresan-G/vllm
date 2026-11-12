@@ -430,6 +430,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         )
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
         self.fused_moe_impl: XpuFusedMoe | None = None
+        self._gather_offload = False
         is_xe2_or_xe3 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
         if not is_xe2_or_xe3:
             raise NotImplementedError(
@@ -541,6 +542,11 @@ class XPUExperts(mk.FusedMoEExpertsModular):
             )
         if self.fused_moe_impl is None:
             topk = topk_ids.size(-1)
+            # The gather only pays off when the experts live in host memory.
+            self._gather_offload = envs.VLLM_XPU_MOE_GATHER_OFFLOAD and (
+                getattr(w1, "_vllm_is_uva_offloaded", False)
+                or getattr(w2, "_vllm_is_uva_offloaded", False)
+            )
             if (
                 self.quant_config is not None
                 and self.quant_config.weight_quant_dtype == "mxfp4"
@@ -569,7 +575,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
         assert self.fused_moe_impl is not None
         if expert_map is not None:
             self.fused_moe_impl.expert_map = expert_map
-        if envs.VLLM_XPU_MOE_GATHER_OFFLOAD:
+        if self._gather_offload:
             _run_gather_offload_pipe(
                 self.fused_moe_impl,
                 output,
