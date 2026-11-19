@@ -3,9 +3,10 @@
 #SBATCH --output=slurm-tp-%j.out
 #SBATCH --time=02:59:00
 
-# Multi-node pure-TP (PP=1, TP = GPN * NNODES) online serving + benchmark for
+# Multi-node TP x PP (TP = GPN * NNODES / PP) online serving + benchmark for
 # Kimi-K3 on XPU. Launch with bash; the script submits itself:
 #   bash tp_multinode_serve.sh                        # TP=16: 2 nodes x 8 GPUs
+#   PP=2 bash tp_multinode_serve.sh                   # TP=8 x PP=2 over 2 nodes
 #   GPN=1 bash tp_multinode_serve.sh                  # TP=2:  2 nodes x GPU 0
 #   GPN=1 GPU_IDS=4 NUM_LAYERS=2 bash tp_multinode_serve.sh
 #   GPN=4 NNODES=2 GPU_IDS=0,1,2,3 bash tp_multinode_serve.sh    # TP=8
@@ -14,10 +15,16 @@
 #   NNODES=1 GPN=2 NUM_LAYERS=6 NODELIST=pcl-kini04 bash tp_multinode_serve.sh  # TP=2 on kini04
 # GPU_IDS (default 0..GPN-1) picks the GPUs used on every node, in rank order;
 # ':'-separated lists give node k its own list (k-th entry).
+# Run outputs (slurm/server/benchmark logs, profiles, gdb dumps, step timings)
+# go to RUN_DIR (default ../runs next to SCRIPT_DIR).
+# MAX_CONCURRENCY defaults to PP so every pipeline stage has a request in flight.
+# VLLM_LOG_STEP_TIMINGS=1: every rank writes per-rank step timings to
+# RUN_DIR/vllm_step_timings_<job> (override with VLLM_STEP_TIMING_LOG_DIR);
+# feed that folder to tools/merge_timings.py.
 # NUMA_WATCH=<sec> (default 60, 0 = off) logs per NUMA node the memory consumed
-# since start / free at start / free now, and per mlx5 NIC the node's ranks
-# use, TX/RX MB in the last interval and since a baseline taken before server
-# start.
+# since start / free at start / free now, per mlx5 NIC the node's ranks use,
+# TX/RX MB in the last interval and since a baseline taken before server
+# start, and (USE_NVTOP=1, default) per-GPU memory from `sudo -n nvtop -s`.
 # HANG_DUMP=<sec> (default 0 = off): that many seconds after the benchmark
 # starts, and again 60 s later, node 0 writes gdb backtraces of all threads of
 # its VLLM::EngineCore / VLLM::Worker processes to gdb_<job>_<pid>_<n>.txt.
@@ -28,8 +35,8 @@
 # TRACE=1 (default 0): SYCL_UR_TRACE=2 + CCL_LOG_LEVEL=info, line-buffered, so
 # the last UR/oneCCL calls before a hang land in the server log.
 # PROFILE=1 (default 0): torch profiler over the whole benchmark (bench
-# --profile); traces in profiles/<job>/, plus copies of the slurm, server and
-# benchmark logs at exit.
+# --profile); traces in RUN_DIR/profiles/<job>/, plus copies of the slurm,
+# server and benchmark logs at exit.
 # MAX_MODEL_LEN (default 2000) also sets --max-num-batched-tokens.
 # NUM_GPU_BLOCKS (default 10; empty = let vLLM size the KV cache from
 # --gpu-memory-utilization) -> --num-gpu-blocks-override.
@@ -73,13 +80,14 @@ MODEL=${MODEL:-"moonshotai/Kimi-K3"}
 INPUT_LEN=${INPUT_LEN:-4}
 OUTPUT_LEN=${OUTPUT_LEN:-21}
 NUM_PROMPTS=${NUM_PROMPTS:-3}
-MAX_CONCURRENCY=${MAX_CONCURRENCY:-1}
+MAX_CONCURRENCY=${MAX_CONCURRENCY:-$PP}
 CPU_OFFLOAD_GB=${CPU_OFFLOAD_GB:-2000}
 CPU_OFFLOAD_PARAMS=${CPU_OFFLOAD_PARAMS:-experts}
 DUMMY_WEIGHTS=${DUMMY_WEIGHTS:-1}
 NUM_LAYERS=${NUM_LAYERS:-0}
 MIN_MOE_INTER=${MIN_MOE_INTER:-192}
 NUMA_WATCH=${NUMA_WATCH:-60}
+USE_NVTOP=${USE_NVTOP:-1}
 HANG_DUMP=${HANG_DUMP:-0}
 DEBUGPY=${DEBUGPY:-0}
 TRACE=${TRACE:-0}
@@ -94,21 +102,23 @@ VERIFY_MAX_TOKENS=${VERIFY_MAX_TOKENS:-512}
 
 GPU_ENV=${GPU_ENV:-"vllm_0.28.1rc0+kimi_xpu_src_2026.2"}
 CONDA_BASE=${CONDA_BASE:-"/data/nfs_home/sundares/miniforge3"}
-SCRIPT_DIR=${SCRIPT_DIR:-"/data/nfs_home/sundares/vllm/vllm/examples/others/nixl_connector"}
+SCRIPT_DIR=${SCRIPT_DIR:-"/data/nfs_home/sundares/vllm/vllm/examples/scale_out/xpu_multinode/serve"}
 SELF="${SCRIPT_DIR}/tp_multinode_serve.sh"
+RUN_DIR=${RUN_DIR:-"${SCRIPT_DIR%/*}/runs"}
 PARTITION=${PARTITION:-bmtxb70}
 NODELIST=${NODELIST:-}  # optional sbatch --nodelist, e.g. pcl-kini04
 
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
     export GPN NNODES PP GPU_IDS MODEL INPUT_LEN OUTPUT_LEN NUM_PROMPTS \
         MAX_CONCURRENCY CPU_OFFLOAD_GB CPU_OFFLOAD_PARAMS DUMMY_WEIGHTS \
-        NUM_LAYERS MIN_MOE_INTER GPU_ENV CONDA_BASE SCRIPT_DIR MASTER_PORT NUMA_WATCH \
-        HANG_DUMP DEBUGPY TRACE PROFILE CCL_LAUNCHER PIN_MODE \
+        NUM_LAYERS MIN_MOE_INTER GPU_ENV CONDA_BASE SCRIPT_DIR RUN_DIR MASTER_PORT \
+        NUMA_WATCH USE_NVTOP HANG_DUMP DEBUGPY TRACE PROFILE CCL_LAUNCHER PIN_MODE \
         MAX_MODEL_LEN NUM_GPU_BLOCKS VERIFY VERIFY_MAX_TOKENS GPU_MEM_UTIL
+    mkdir -p "$RUN_DIR"
     exec sbatch --nodes="${NNODES}" --ntasks-per-node=1 \
         --partition="${PARTITION}" ${NODELIST:+--nodelist="${NODELIST}"} \
         --job-name="vllm_${TAG}" \
-        --output="slurm-${TAG}-n${NNODES}-%j.out" --export=ALL "${SELF}"
+        --output="${RUN_DIR}/slurm-${TAG}-n${NNODES}-%j.out" --export=ALL "${SELF}"
 fi
 
 if [[ -z "${TP16_UNDER_SRUN:-}" ]]; then
@@ -198,7 +208,7 @@ if (( ${#gpu_ids[@]} != GPN )); then
     log "GPU_IDS=${GPU_IDS} has ${#gpu_ids[@]} entries, expected GPN=${GPN}"
     exit 1
 fi
-mask=(); numa=(); wrk=(); nic=(); cpus=()
+mask=(); numa=(); ccl_cpu=(); nic=(); cpus=()
 for g in "${gpu_ids[@]}"; do
     if (( g >= ${#_gpu_numa[@]} )); then
         log "GPU ${g} not present (found ${#_gpu_numa[@]} Intel GPUs)"
@@ -207,11 +217,11 @@ for g in "${gpu_ids[@]}"; do
     mask+=("$g")
     numa+=("${_gpu_numa[g]}")
     gpu_block "$g"
-    wrk+=("$blk_ccl")
+    ccl_cpu+=("$blk_ccl")
     [[ "$PIN_MODE" == "cores" ]] && cpus+=("$blk_cpus")
     [[ -e /sys/class/infiniband/mlx5_$((g / 2)) ]] && nic+=("mlx5_$((g / 2))")
 done
-[[ "$PIN_MODE" == "auto" ]] && wrk=(auto)
+[[ "$PIN_MODE" == "auto" ]] && ccl_cpu=(auto)
 nic_uniq=()
 if (( ${#nic[@]} == ${#mask[@]} )); then
     NIC_ENV="CCL_OFI_DOMAIN_NAMES=$(IFS=,; echo "${nic[*]}")"
@@ -223,18 +233,20 @@ else
 CCL_SYCL_ENABLE_PIPELINE_GPU_RDMA=0"
 fi
 log "GPU_IDS=${GPU_IDS} numa_bind_nodes=${numa[*]} nics=${nic[*]} \
-PIN_MODE=${PIN_MODE} worker_affinity=${wrk[*]} cpus=${cpus[*]}"
+PIN_MODE=${PIN_MODE} worker_affinity=${ccl_cpu[*]} cpus=${cpus[*]}"
 
 SERVE_ENV="ZE_AFFINITY_MASK=$(IFS=,; echo "${mask[*]}") \
 ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 \
 CCL_PROCESS_LAUNCHER=${CCL_LAUNCHER} LOCAL_WORLD_SIZE=${GPN} \
-CCL_WORKER_AFFINITY=$(IFS=,; echo "${wrk[*]}") \
+CCL_WORKER_AFFINITY=$(IFS=,; echo "${ccl_cpu[*]}") \
 ${NIC_ENV} \
 VLLM_XPU_MOE_GATHER_OFFLOAD=${VLLM_XPU_MOE_GATHER_OFFLOAD:-1} \
 VLLM_XPU_ENABLE_XPU_GRAPH=${VLLM_XPU_ENABLE_XPU_GRAPH:-1} \
 VLLM_LOGGING_LEVEL=${VLLM_LOGGING_LEVEL:-DEBUG} \
 PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:0 \
 TRITON_DEFAULT_BACKEND=intel"
+[[ "${VLLM_LOG_STEP_TIMINGS:-0}" == "1" ]] && SERVE_ENV+=" VLLM_LOG_STEP_TIMINGS=1 \
+VLLM_STEP_TIMING_LOG_DIR=${VLLM_STEP_TIMING_LOG_DIR:-${RUN_DIR}/vllm_step_timings_${SLURM_JOB_ID}}"
 [[ "$TRACE" == "1" ]] && SERVE_ENV+=" SYCL_UR_TRACE=2 CCL_LOG_LEVEL=info \
 stdbuf -oL -eL"
 
@@ -254,7 +266,7 @@ TEXT_OVR=()
     TEXT_OVR+=("\"min_moe_intermediate_per_partition\":${MIN_MOE_INTER}")
 (( ${#TEXT_OVR[@]} )) && SERVE_ARGS+=" --hf-overrides \
 '{\"text_config\":{$(IFS=,; echo "${TEXT_OVR[*]}")}}'"
-PROFILE_DIR="${SCRIPT_DIR}/profiles/${SLURM_JOB_ID}"
+PROFILE_DIR="${RUN_DIR}/profiles/${SLURM_JOB_ID}"
 BENCH_ARGS=()
 if [[ "$PROFILE" == "1" ]]; then
     SERVE_ARGS+=" --profiler-config '{\"profiler\":\"torch\",\
@@ -313,6 +325,11 @@ numa_watch() {
                 'BEGIN{g=1048576; printf "consumed %.2f GiB / total %.2f GiB / " \
                 "remaining %.2f GiB", (b - f) / g, b / g, f / g}')"
         done
+        if [[ "$USE_NVTOP" == "1" ]]; then
+            sudo -n nvtop -s 2>/dev/null | grep mem_util \
+                | awk '{print "GPU " NR - 1 ": " $0}' \
+                | while read -r l; do log "$l"; done
+        fi
         for n in "${!base_tx[@]}"; do
             read -r tx rx < <(mlx5_bytes "$n") || continue
             log "mlx5 ${n}: $(awk -v w="$NUMA_WATCH" \
@@ -383,7 +400,7 @@ cleanup() {
         local out
         out=$(scontrol show job "${SLURM_JOB_ID}" | sed -n 's/^ *StdOut=//p')
         [[ -f "$out" ]] || \
-            out="${SLURM_SUBMIT_DIR}/slurm-${TAG}-n${NNODES}-${SLURM_JOB_ID}.out"
+            out="${RUN_DIR}/slurm-${TAG}-n${NNODES}-${SLURM_JOB_ID}.out"
         mkdir -p "${PROFILE_DIR}"
         cp -f "$out" "server_${TAG}_n${NNODES}_head_${SLURM_JOB_ID}.log" \
             "benchmark_${TAG}_n${NNODES}_${SLURM_JOB_ID}.log" "${PROFILE_DIR}/" \
@@ -463,7 +480,7 @@ worker_main() {
     wait "$!"
 }
 
-cd "$SCRIPT_DIR"
+cd "$RUN_DIR"
 unset LD_PRELOAD FI_VERBS_DEVICE_NAME
 source "$CONDA_BASE/etc/profile.d/conda.sh"
 conda activate "$GPU_ENV"

@@ -1,5 +1,13 @@
-# Installation Instructions
-## NVIDIA GPUs:
+# Kimi-K3 multi-node serving on XPU
+
+Layout: `serve/` launch scripts, `tools/` log/profile analysis
+(`merge_timings.py`), `fabtests/` libfabric checks, `runs/` (gitignored) all run
+outputs.
+
+## Installation Instructions
+
+### NVIDIA GPUs
+
 ```bash
 bash << 'SCRIPT' 2>&1 | tee build_cuda_0.28.1rc0_$(date +%Y%m%d_%H%M%S).log
 set -xe
@@ -45,7 +53,9 @@ done
 set +xe
 SCRIPT
 ```
-## Intel GPUs:
+
+### Intel GPUs
+
 ```bash
 bash << 'SCRIPT' 2>&1 | tee build_xpu_0.28.1rc0+kimi_$(date +%Y%m%d_%H%M%S).log
 set -xe
@@ -121,7 +131,9 @@ cd ../vllm
 set +xe
 SCRIPT
 ```
-## CPUs:
+
+### CPUs
+
 ```bash
 bash << 'SCRIPT' 2>&1 | tee build_cpu_0.28.1rc0_$(date +%Y%m%d_%H%M%S).log
 set -xe
@@ -193,15 +205,19 @@ set +xe
 SCRIPT
 ```
 
-# Run Scripts
-## Disagg Prefill/Decode Serving:
+## Run Scripts
+
+### Disagg Prefill/Decode Serving
+
 ```bash
 # Launches a GPU prefiller + CPU decoder + toy proxy behind a single OpenAI-compatible
 # endpoint, connected via NixlConnector. The run and evaluation (bench/accuracy) steps
 # are part of it.
 bash disagg_example_nixl.sh
 ```
+
 Notes:
+
 - `prefiller_decoder_vllm_launcher.sh prefiller|decoder <model>` is the per-role launcher
   invoked by `disagg_example_nixl.sh`. The prefiller (`kv_role: kv_producer`) runs with
   `VLLM_KV_CACHE_LAYOUT="NHD"`; the decoder (`kv_role: kv_consumer`) runs the CPU backend
@@ -217,20 +233,33 @@ Notes:
   host transports instead of picking a CUDA transport against pinned host memory
   (`ptrace_scope=0` is required for the `sm`/CMA transport).
 
-## Pure GPU/CPU:
+### Multi-node TP x PP (Intel GPUs)
 
-### Nvidia/Intel GPU Server side
 ```bash
-sbatch pure_gpu_trial.sh
+bash serve/tp_multinode_serve.sh                    # TP=16 over 2 nodes
+PP=2 bash serve/tp_multinode_serve.sh               # TP=8 x PP=2 over 2 nodes
 ```
 
-### CPU Server side
+See the header of `serve/tp_multinode_serve.sh` for all knobs.
+
+### Pure GPU/CPU
+
+#### Nvidia/Intel GPU Server side
+
 ```bash
-sbatch pure_cpu_trial.sh
+cd runs && sbatch ../serve/pure_gpu_trial.sh
 ```
 
-## Evaluation Scripts - Client side:
-### For Performance measurement
+#### CPU Server side
+
+```bash
+cd runs && sbatch ../serve/pure_cpu_trial.sh
+```
+
+### Evaluation Scripts - Client side
+
+#### For Performance measurement
+
 ```bash
 export MODEL="Qwen/Qwen2.5-1.5B-Instruct"
 export INPUT_LEN=8192
@@ -240,7 +269,9 @@ export VLLM_LOGGING_LEVEL=DEBUG
 # Remove profile at the end if not needed
 $(which vllm) bench serve --port 9000 --seed $(date +%s)         --model $MODEL         --dataset-name random --random-input-len $INPUT_LEN --random-output-len $OUTPUT_LEN         --num-prompts $NUM_PROMPTS --max-concurrency 1 --ignore-eos --profile
 ```
-### For accuracy test
+
+#### For accuracy test
+
 ```bash
 export MODEL="Qwen/Qwen3-30B-A3B"
 curl -X POST http://localhost:9000/v1/completions -H "Content-Type: application/json" -d '{    "model": "'"$MODEL"'",    "prompt": "Write a rich, vivid, slightly humorous free-verse poem about the craft of software engineering and coding. Describe in detail long nights spent debugging elusive bugs, the glow of multiple monitors, half-finished mugs of cold coffee, and the quiet hum of machines in an almost empty office or home workspace. Show the emotional roller coaster of reading confusing legacy code, adding one more log line, watching stack traces scroll by, and wondering what the previous developer was thinking when they designed this system. Include scenes of collaboration: pair programming sessions, code review comments that are both kind and blunt, whiteboard diagrams that start neat and end as chaotic scribbles, and chat messages full of links to docs, tickets, and pull requests. Mention modern tools and rituals of the craft: version control, feature branches, continuous integration pipelines, flaky tests, deployment scripts, and dashboards that flip from red to green. Contrast the stress of production incidents, paging alerts, and frantic hotfixes with the quiet, satisfying moment when all tests finally pass, the pipeline is green, and the release is tagged. Use concrete imagery that developers recognize, add gentle inside jokes about off by one errors and mysterious race conditions, and keep the overall tone hopeful and affirming. Celebrate the creativity, persistence, and teamwork that make software possible, and end on a note of cautious but genuine optimism about the next refactor, the next big feature, and the next late night that somehow feels worth it.", "max_tokens": 100,    "temperature": 0.7  }'

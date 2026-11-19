@@ -13,8 +13,8 @@ hostname
 lscpu
 numactl -H | grep -E 'node [0-9]+ (size|free)'
 for node in /sys/devices/system/node/node[0-9]*; do
-    nid=$(basename $node | tr -d 'node')
-    awk -v n=$nid '/MemTotal/{t=$4} /MemFree/{f=$4} /FilePages/{c=$4} /Slab/{s=$4} END{printf "node%s: total=%.2fGB free=%.2fGB actual_used=%.2fGB page_cache=%.2fGB\n", n, t/1024/1024, f/1024/1024, (t-f-c-s)/1024/1024, (c+s)/1024/1024}' $node/meminfo
+    nid=$(basename "$node" | tr -d 'node')
+    awk -v n="$nid" '/MemTotal/{t=$4} /MemFree/{f=$4} /FilePages/{c=$4} /Slab/{s=$4} END{printf "node%s: total=%.2fGB free=%.2fGB actual_used=%.2fGB page_cache=%.2fGB\n", n, t/1024/1024, f/1024/1024, (t-f-c-s)/1024/1024, (c+s)/1024/1024}' "$node/meminfo"
 done
 sudo nvtop -s | grep mem_util | awk '{print "GPU " NR-1 ":", $0}'
 
@@ -181,7 +181,7 @@ fi
 GPU_ENV="vllm_0.28.1rc0+kimi_xpu"
 
 CONDA_BASE="/data/nfs_home/sundares/miniforge3"
-SCRIPT_DIR="/data/nfs_home/sundares/vllm/vllm/examples/others/nixl_connector"
+RUN_DIR="/data/nfs_home/sundares/vllm/vllm/examples/scale_out/xpu_multinode/runs"
 
 # Set USE_UNITRACE=1 to trace only the benchmark window with Intel unitrace.
 # vllm serve is launched paused; tracing is resumed just before `vllm bench
@@ -243,13 +243,13 @@ kill_session() {
 
 stop_server() {
     log "Stopping server…"
-    ps -u $USER -o pid,ppid,pgid,sid,cmd || true
+    ps -u "$USER" -o pid,ppid,pgid,sid,cmd || true
     # Graceful SIGTERM to each tracked session
     for sid in "${PIDS[@]}"; do
         kill_session "$sid" TERM
     done
     sleep 30
-    ps -u $USER -o pid,ppid,pgid,sid,cmd || true
+    ps -u "$USER" -o pid,ppid,pgid,sid,cmd || true
     # Force SIGKILL any survivors
     for sid in "${PIDS[@]}"; do
         kill_session "$sid" KILL
@@ -257,7 +257,7 @@ stop_server() {
     wait -- "${PIDS[@]}" 2>/dev/null || true
     PIDS=()
     log "Cleaning up shared memory..."
-    find /dev/shm -maxdepth 1 -user $USER -type f -exec rm -f {} +
+    find /dev/shm -maxdepth 1 -user "$USER" -type f -exec rm -f {} +
 
     # Per-node memory diff
     while IFS='=:' read -r node free_kb actual_kb cache_kb; do
@@ -297,8 +297,8 @@ wait_for_server() {
 
     numactl -H | grep -E 'node [0-9]+ (size|free)'
     for node in /sys/devices/system/node/node[0-9]*; do
-        nid=$(basename $node | tr -d 'node')
-        awk -v n=$nid '/MemTotal/{t=$4} /MemFree/{f=$4} /FilePages/{c=$4} /Slab/{s=$4} END{printf "node%s: total=%.2fGB free=%.2fGB actual_used=%.2fGB page_cache=%.2fGB\n", n, t/1024/1024, f/1024/1024, (t-f-c-s)/1024/1024, (c+s)/1024/1024}' $node/meminfo
+        nid=$(basename "$node" | tr -d 'node')
+        awk -v n="$nid" '/MemTotal/{t=$4} /MemFree/{f=$4} /FilePages/{c=$4} /Slab/{s=$4} END{printf "node%s: total=%.2fGB free=%.2fGB actual_used=%.2fGB page_cache=%.2fGB\n", n, t/1024/1024, f/1024/1024, (t-f-c-s)/1024/1024, (c+s)/1024/1024}' "$node/meminfo"
     done
     sudo nvtop -s | grep mem_util | awk '{print "GPU " NR-1 ":", $0}'
 
@@ -330,8 +330,8 @@ wait_for_server() {
 # Print per-node stats as "nodeN=free:actual_used:page_cache" lines (stdout, all in kB)
 snapshot_stats_per_node() {
     for node in /sys/devices/system/node/node[0-9]*; do
-        nid=$(basename $node | tr -d 'node')
-        awk -v n=$nid '/MemTotal/{t=$4} /MemFree/{f=$4} /FilePages/{c=$4} /Slab/{s=$4} END{printf "node%s=%d:%d:%d\n", n, f, t-f-c-s, c+s}' $node/meminfo
+        nid=$(basename "$node" | tr -d 'node')
+        awk -v n="$nid" '/MemTotal/{t=$4} /MemFree/{f=$4} /FilePages/{c=$4} /Slab/{s=$4} END{printf "node%s=%d:%d:%d\n", n, f, t-f-c-s, c+s}' "$node/meminfo"
     done
 }
 
@@ -340,7 +340,7 @@ main() {
     trap cleanup INT
     trap cleanup TERM
 
-    cd $SCRIPT_DIR
+    cd $RUN_DIR
     source $CONDA_BASE/etc/profile.d/conda.sh
     conda activate $GPU_ENV
 
@@ -377,7 +377,6 @@ main() {
 
         sycl-ls --verbose
 
-        # NEOReadDebugKeys=1 EnableImplicitConvertionToCounterBasedEvents=0 \\
         ${COMMON_SERVE_ENV} \\
         ${UNITRACE_PREFIX} \\
         ${NUMACTL_PREFIX} \\
@@ -394,7 +393,7 @@ main() {
     " > >(tee server.log) 2>&1 &
 
     server_pid=$!
-    PIDS+=($server_pid)
+    PIDS+=("$server_pid")
 
     wait_for_server 9000 $server_pid
 
@@ -417,7 +416,7 @@ main() {
     fi
 
     # python -m debugpy --listen 0.0.0.0:5678 --wait-for-client \
-    $(which vllm) bench serve --port 9000 --seed $(date +%s) \
+    $(which vllm) bench serve --port 9000 --seed "$(date +%s)" \
         --model $MODEL --trust-remote-code \
         --dataset-name random --random-input-len $INPUT_LEN --random-output-len $OUTPUT_LEN \
         --num-prompts $NUM_PROMPTS --max-concurrency 1 ${PROFILE_BENCH_ARG} \
