@@ -1,278 +1,125 @@
 # Kimi-K3 multi-node serving on XPU
 
-Layout: `serve/` launch scripts, `tools/` log/profile analysis
-(`merge_timings.py`), `fabtests/` libfabric checks, `runs/` (gitignored) all run
-outputs.
+Layout: `setup/` build scripts for the source-built XPU stack, `serve/` launch
+scripts, `tools/` log/profile analysis (`merge_timings.py`), `runs/`
+(gitignored) all run outputs.
+
+## Software stack
+
+Intel GPUs (BMG) only. Everything below the vLLM layer is built from source
+against the oneAPI 2026.2 compiler.
+
+| Component | Version | Install prefix |
+| --- | --- | --- |
+| oneAPI Deep Learning Essentials | 2026.2: DPC++/C++ compiler 2026.2.0 (2026.2.0.20261001), MKL 2026.2, TCM 1.6, UMF 1.2, PTI 1.2 | `~/opt/intel/oneapi-dle-2026.2` |
+| GPU driver (NEO) | [compute-runtime](https://github.com/intel/compute-runtime) master `e0c5d3a2b57078036ed0b873c8467a60374d725e` (2026-11-09, "fix: load SIP header file next to SIP binary"), Level Zero loader v1.35.0, IGC + gmmlib from release 26.40.40196.8 | `~/opt/intel-gpu/neo-master-e0c5d3a2b5` |
+| libfabric | [main](https://github.com/ofiwg/libfabric) `790f0fb944f4cbeeb4381c99db6ba827ce5ded27` + `setup/lf-afib-rxm-fix.patch` (rxm AF_IB peer lookup); verbs/rxm/shm/tcp, `--with-ze` | `~/opt/libfabric-main-afibfix-ze-2026.0` |
+| oneCCL | v2 2022.3 from an internal source tree with additional patches; `CCL_ENABLE_ARCB=ON` | `~/opt/oneccl/2022.3-src-2026.2-bmg` |
+| Intel MPI | 2021.19.2 (`impi-rt` / `impi-devel` wheels); launcher and oneCCL tests only | `~/opt/intel/impi-2021.19.2` |
+| PyTorch | v2.15.0 from source (`2.15.0+xpu`), torch-xpu-ops `1dda266d` (pinned by `third_party/xpu.txt`); `USE_XCCL=1`, `TORCH_XPU_ARCH_LIST=bmg` | conda env `xpu_src_2026.2`, wheel in `~/opt/wheels` |
+| Python deps | triton 3.9.0+xpu / triton-xpu 3.9.0, torchvision 0.29.2+xpu, torchaudio 2.11.1+xpu, torchcodec 0.17.0+cpu | |
+| vllm-xpu-kernels | `d7a13b4` ([PR #480](https://github.com/vllm-project/vllm-xpu-kernels/pull/480), KDA / Kimi-Linear); AOT `bmg,bmg-g21-a0,bmg-g31-a0`, `VLLM_XPU_ENABLE_XE3P=OFF` | `~/vllm/vllm-xpu-kernels-2026.2` |
+| vLLM | this tree, editable, `VLLM_VERSION_OVERRIDE=v0.28.1rc0+kimi.xpu.src2026.2` | conda env `vllm_0.28.1rc0+kimi_xpu_src_2026.2` |
+
+The DLE `setvars.sh` is never sourced: its bundled oneCCL 2022.2 and
+libfabric 2.6 would shadow the source-built ones. Only the individual
+component `env/vars.sh` scripts are used.
 
 ## Installation Instructions
 
-### NVIDIA GPUs
+All scripts are staged (`STAGES="..."` reruns a subset) and keep their
+intermediate trees under `~/opt/src`. Run them from this directory, in order.
+
+### 1. GPU driver (NEO + Level Zero)
 
 ```bash
-bash << 'SCRIPT' 2>&1 | tee build_cuda_0.28.1rc0_$(date +%Y%m%d_%H%M%S).log
-set -xe
-# Ensure that the tag is present as it is needed for proper versioning purpose
-# git fetch vllm_public tag v0.28.1rc0 --no-tags
-# git reset --hard v0.28.1rc0
-CONDA_BASE="/data/nfs_home/sundares/miniforge3"
-source $CONDA_BASE/etc/profile.d/conda.sh
-conda create -n vllm_0.28.1rc0_cuda python==3.12 -y
-mkdir -p $CONDA_BASE/envs/vllm_0.28.1rc0_cuda/etc/conda/activate.d
-cat > $CONDA_BASE/envs/vllm_0.28.1rc0_cuda/etc/conda/activate.d/cuda-vars.activate.sh << 'EOF'
-#!/bin/bash
-
-[[ "$-" != *x* ]] && _xtrace_was_off=1 && set -x
-
-source /swtools/cuda_x86_64/12.9.0/cuda_vars.sh
-
-if [[ -n "$_xtrace_was_off" ]]; then set +x; unset _xtrace_was_off; fi
-EOF
-conda activate vllm_0.28.1rc0_cuda
-pip install "pip<26"
-pip install -r requirements/cuda.txt --extra-index-url https://download.pytorch.org/whl/cu129 -v
-pip install setuptools_scm
-pip install setuptools_rust
-# rm -rf .deps dist *.egg-info
-# pip install . --no-build-isolation -v --extra-index-url https://download.pytorch.org/whl/cu129
-# git ls-files --others --exclude='.vscode' --exclude='example*' --exclude="build*" --exclude=".deps" | xargs rm
-# Ensure to comment out optional modules in setup.py
-VLLM_VERSION_OVERRIDE="v0.28.1rc0" NVCC_THREADS=4 pip install -e . --no-build-isolation -v --extra-index-url https://download.pytorch.org/whl/cu129 --config-settings editable_mode=strict
-TARGET_DIR=$(ls -dt build/__editable__.vllm-* 2>/dev/null | head -1) && \
-[ -n "$TARGET_DIR" ] || { echo "Error: No editable build directory found"; exit 1; } && \
-git ls-files --others --exclude='.vscode' --exclude='example*' --exclude="build*" --exclude=".deps" | \
-grep -E "\.so$" | \
-while IFS= read -r file; do \
-  mkdir -p "$TARGET_DIR/$(dirname "$file")" && \
-  mv "$file" "$TARGET_DIR/$file" && \
-  echo "Moved: $file to $TARGET_DIR/$file"; \
-done
-# NIXL is required for the NixlConnector (see requirements/kv_connectors.txt).
-# Pin the already-installed torch so nixl's other deps resolve without upgrading/replacing it.
-# pip freeze | grep -E '^torch==' > /tmp/nixl_torch_constraint.txt
-# pip install nixl --constraint /tmp/nixl_torch_constraint.txt
-set +xe
-SCRIPT
+bash setup/build_neo_master.sh      # STAGES="l0 neo vars"
 ```
 
-### Intel GPUs
+Clones compute-runtime at the pinned commit if `~/opt/src/neo/compute-runtime`
+is missing and builds it with the system gcc (`NEO_SKIP_UNIT_TESTS=1`,
+`DISABLE_LIBVA=1`). It also adds the plain `ocloc` link that Triton XPU AOT
+needs and writes `intel_gpu_vars.sh` and `intel.icd` into the prefix.
+
+### 2. oneCCL, PyTorch (and libfabric)
 
 ```bash
-bash << 'SCRIPT' 2>&1 | tee build_xpu_0.28.1rc0+kimi_$(date +%Y%m%d_%H%M%S).log
-set -xe
-# Ensure that the tag is present as it is needed for proper versioning purpose
-# git fetch origin tag v0.28.1rc0 --no-tags
-# git reset --hard v0.28.1rc0
-CONDA_BASE="/data/nfs_home/sundares/miniforge3"
-source $CONDA_BASE/etc/profile.d/conda.sh
-conda create -n vllm_0.28.1rc0+kimi_xpu python==3.12 -y
-# Load oneAPI2025.3 and driver modules
-mkdir -p $CONDA_BASE/envs/vllm_0.28.1rc0+kimi_xpu/etc/conda/activate.d
-cat > $CONDA_BASE/envs/vllm_0.28.1rc0+kimi_xpu/etc/conda/activate.d/xpu-vars.activate.sh << 'EOF'
-#!/bin/bash
-
-[[ "$-" != *x* ]] && _xtrace_was_off=1 && set -x
-
-source /swtools/intel/2026.0/oneapi-vars.sh
-# source /swtools/intel/2025.3/oneapi-vars.sh
-source /swtools/intel-gpu/latest/intel_gpu_vars.sh
-# source /swtools/intel-gpu/26.01.36711.4/intel_gpu_vars.sh
-# source /swtools/intel-gpu/main_20251004/intel_gpu_vars.sh
-# export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
-
-export FI_PROVIDER=tcp
-
-if [[ -n "$_xtrace_was_off" ]]; then set +x; unset _xtrace_was_off; fi
-EOF
-conda activate vllm_0.28.1rc0+kimi_xpu
-pip install "pip<26"
-set -x
-pip install -r requirements/xpu.txt --extra-index-url=https://download.pytorch.org/whl/xpu -v
-# rm -rf .deps dist *.egg-info
-# git ls-files --others --exclude='.vscode' --exclude='example*' --exclude="build*" --exclude=".deps" | xargs rm
-VLLM_VERSION_OVERRIDE="v0.28.1rc0+kimi.xpu" VLLM_TARGET_DEVICE=xpu pip install -e . --no-build-isolation -v --extra-index-url=https://download.pytorch.org/whl/xpu --config-settings editable_mode=strict
-TARGET_DIR=$(ls -dt build/__editable__.vllm-* 2>/dev/null | head -1) && \
-[ -n "$TARGET_DIR" ] || { echo "Error: No editable build directory found"; exit 1; } && \
-git ls-files --others --exclude='.vscode' --exclude='example*' --exclude="build*" --exclude=".deps" | \
-grep -E "\.so$" | \
-while IFS= read -r file; do \
-  mkdir -p "$TARGET_DIR/$(dirname "$file")" && \
-  mv "$file" "$TARGET_DIR/$file" && \
-  echo "Moved: $file to $TARGET_DIR/$file"; \
-done
-
-# TODO: Currently no support for VLLM_OFFLOAD_KV_CACHE_TO_CPU due to NIXL. Implement it
-# Now for installing vllm-xpu-kernels
-pip uninstall -y vllm-xpu-kernels
-cd ..
-[ -d ./vllm-xpu-kernels ] || git clone https://github.com/vllm-project/vllm-xpu-kernels.git
-cd vllm-xpu-kernels
-# Fetch the live head of PR #480 (Kimi Delta Attention + Kimi-Linear support)
-# into a detached checkout, so it always tracks the latest push and never
-# collides with a pre-existing local branch name.
-git fetch origin pull/480/head
-git checkout FETCH_HEAD
-# git fetch origin tag v0.1.10 --no-tags
-# git checkout f86cd8ac855b61ac4839d9fe2fe3f390a9baae2f
-
-# git submodule update --init --recursive
-# pip install -r requirements.txt
-rm -rf build *.egg-info .deps
-VLLM_CHUNK_PREFILL_CONFIG=chunk_prefill_default.conf VLLM_PAGED_DECODE_CONFIG=paged_decode_default.conf pip install --no-build-isolation . -v
-cd ../vllm
-
-# NIXL is required for the NixlConnector (see requirements/kv_connectors.txt).
-# Pin the already-installed torch so nixl's other deps resolve without upgrading/replacing it.
-# pip freeze | grep -E '^torch==' > /tmp/nixl_torch_constraint.txt
-# pip install nixl --constraint /tmp/nixl_torch_constraint.txt
-
-# pip uninstall -y triton triton-xpu
-# pip install triton-xpu==3.7.1 --extra-index-url=https://download.pytorch.org/whl/xpu
-
-set +xe
-SCRIPT
+screen -dmS xpu262 bash -c 'CCL_SRC=<oneccl-v2 tree> bash setup/build_xpu_src_2026.2.sh > build_xpu_src_2026.2_$(date +%Y%m%d_%H%M%S).log 2>&1'
+STAGES=wheel bash setup/build_xpu_src_2026.2.sh     # torch wheel -> ~/opt/wheels
 ```
 
-### CPUs
+Default stages are `impi env oneccl torch verify`:
+
+- `impi`: Intel MPI from the PyPI wheels (DLE ships no `mpi.h` / `mpicc`).
+- `env`: conda env `xpu_src_2026.2` with the DLE 2026.2 components and NEO.
+- `oneccl`: builds the internal oneCCL tree in `CCL_SRC` (already patched)
+  with icx/icpx, plus its benchmarks and tests
+  (`~/opt/oneccl-benchmarks/2022.3-src-2026.2-bmg`).
+- `torch`: v2.15.0 worktree `~/pytorch-2.15` built against that oneCCL. GCC 14
+  needs `-Wno-error=free-nonheap-object` for torch-xpu-ops, which is patched in
+  when `-Werror` is present.
+- `libfabric` (opt-in): rebuilds libfabric with the rxm patch. By default the
+  existing `~/opt/libfabric-main-afibfix-ze-2026.0` is reused.
+
+### 3. vLLM + vllm-xpu-kernels
 
 ```bash
-bash << 'SCRIPT' 2>&1 | tee build_cpu_0.28.1rc0_$(date +%Y%m%d_%H%M%S).log
-set -xe
-# Ensure that the tag is present as it is needed for proper versioning purpose
-# git fetch origin tag v0.28.1rc0 --no-tags
-# git reset --hard v0.28.1rc0
-CONDA_BASE="/data/nfs_home/sundares/miniforge3"
-source $CONDA_BASE/etc/profile.d/conda.sh
-source /swtools/intel/2025.3/oneapi-vars.sh
-conda create -n vllm_0.28.1rc0_cpu python==3.12 -y
-conda activate vllm_0.28.1rc0_cpu
-pip install "pip<26"
-pip install -r requirements/cpu.txt --extra-index-url https://download.pytorch.org/whl/cpu
-pip install setuptools_rust
-pip install setuptools_scm
-conda install -y gperftools
-rm -rf .deps dist *.egg-info
-# git ls-files --others --exclude='.vscode' --exclude='example*' --exclude="build*" --exclude=".deps" | xargs rm
-# VLLM_CPU_AMXBF16=true VLLM_TARGET_DEVICE=cpu pip install . --no-build-isolation -v --extra-index-url https://download.pytorch.org/whl/cpu 
-VLLM_VERSION_OVERRIDE="v0.28.1rc0+cpu" VLLM_CPU_AMXBF16=true VLLM_TARGET_DEVICE=cpu pip install -e . --no-build-isolation -v --extra-index-url https://download.pytorch.org/whl/cpu --config-settings editable_mode=strict
-TARGET_DIR=$(ls -dt build/__editable__.vllm-* 2>/dev/null | head -1) && \
-[ -n "$TARGET_DIR" ] || { echo "Error: No editable build directory found"; exit 1; } && \
-git ls-files --others --exclude='.vscode' --exclude='example*' --exclude="build*" --exclude=".deps" | \
-grep -E "\.so$" | \
-while IFS= read -r file; do \
-  mkdir -p "$TARGET_DIR/$(dirname "$file")" && \
-  mv "$file" "$TARGET_DIR/$file" && \
-  echo "Moved: $file to $TARGET_DIR/$file"; \
-done
-mkdir -p $CONDA_BASE/envs/vllm_0.28.1rc0_cpu/etc/conda/activate.d
-cat > $CONDA_BASE/envs/vllm_0.28.1rc0_cpu/etc/conda/activate.d/cpu-vars.activate.sh << EOF
-#!/bin/bash
-
-[[ "\$-" != *x* ]] && _xtrace_was_off=1 && set -x
-
-TC_PATH="$CONDA_BASE/envs/vllm_0.28.1rc0_cpu/lib/libtcmalloc_minimal.so"
-IOMP_PATH="$CONDA_BASE/envs/vllm_0.28.1rc0_cpu/lib/libiomp5.so"
-
-export LD_PRELOAD="\${TC_PATH}:\${IOMP_PATH}\${LD_PRELOAD:+:\${LD_PRELOAD}}"
-
-if [[ -n "\$_xtrace_was_off" ]]; then set +x; unset _xtrace_was_off; fi
-EOF
-mkdir -p $CONDA_BASE/envs/vllm_0.28.1rc0_cpu/etc/conda/deactivate.d
-cat > $CONDA_BASE/envs/vllm_0.28.1rc0_cpu/etc/conda/deactivate.d/cpu-vars.deactivate.sh << EOF
-#!/bin/bash
-
-[[ "\$-" != *x* ]] && _xtrace_was_off=1 && set -x
-
-LD_PRELOAD=":\${LD_PRELOAD}:"
-LD_PRELOAD="\${LD_PRELOAD//:\${TC_PATH}:/:}"
-LD_PRELOAD="\${LD_PRELOAD//:\${IOMP_PATH}:/:}"
-
-unset TC_PATH
-unset IOMP_PATH
-
-# Collapse any consecutive colons left by the removals
-while [[ "\$LD_PRELOAD" == *::* ]]; do LD_PRELOAD="\${LD_PRELOAD//::/:}"; done
-LD_PRELOAD="\${LD_PRELOAD#:}"
-LD_PRELOAD="\${LD_PRELOAD%:}"
-if [[ -z "\$LD_PRELOAD" ]]; then unset LD_PRELOAD; else export LD_PRELOAD; fi
-
-if [[ -n "\$_xtrace_was_off" ]]; then set +x; unset _xtrace_was_off; fi
-EOF
-# NIXL is required for the NixlConnector (see requirements/kv_connectors.txt).
-# Pin the already-installed torch so nixl's other deps resolve without upgrading/replacing it.
-pip freeze | grep -E '^torch==' > /tmp/nixl_torch_constraint.txt
-pip install nixl --constraint /tmp/nixl_torch_constraint.txt
-set +xe
-SCRIPT
+screen -dmS vllm262 bash -c 'bash setup/build_vllm_xpu_src_2026.2.sh > build_vllm_xpu_src_2026.2_$(date +%Y%m%d_%H%M%S).log 2>&1'
 ```
+
+Stages `wheel env deps vllm kernels verify` create
+`vllm_0.28.1rc0+kimi_xpu_src_2026.2`. In that env:
+
+- torch is the source-built wheel, pinned via a constraints file.
+- `requirements/xpu.txt` is installed without its torch/triton/kernels pins.
+- vLLM is an editable install of this tree; its `.so` files move into the env's
+  own `build/__editable__.vllm-*` dir.
+- vllm-xpu-kernels is built from PR #480.
+- `setup/xpu-vars-2026.2.activate.sh` is installed as
+  `etc/conda/activate.d/xpu-vars.activate.sh`.
+
+### Runtime environment (`xpu-vars-2026.2.activate.sh`)
+
+Every value keeps a caller-provided override.
+
+- `LD_PRELOAD` Intel `libiomp5` as the single OpenMP runtime (torch 2.15 loads
+  both libgomp and libomp, and `Tensor.pin_memory()` hits libomp `kmp_runtime`
+  asserts). `XPU_OMP_PRELOAD=` disables it.
+- oneCCL over OFI: `FI_PROVIDER="verbs;ofi_rxm"`, `CCL_ATL_HMEM=1`, direct and
+  pipelined GPU RDMA.
+- `CCL_SYCL_P2P_LEVEL=node` (oneCCL default): GPU IPC across the whole node.
+  `numa` keeps IPC within a NUMA node and sends cross-NUMA traffic over the
+  NICs. `node` is faster for small messages, `numa` for large ones. Decode ITL
+  is dominated by small collectives, so `node` is the default here (TP16 median
+  ITL 148 ms vs 166 ms with `numa`).
+- `PROXY=1` (default) enables the oneCCL scale-out proxy for all collectives.
+- `GRAPH_SCALEOUT=1` (default, needs the proxy) forces graph-safe scale-out
+  algorithms (`ring`, alltoall `scatter`). Under XPU graph capture "auto"
+  otherwise picks host-staged "direct".
+- `CCL_SYCL_HOST_TASK_TYPE=eventless`: the default host task cannot be captured
+  in a graph and hung in eager allreduce. Requires the 2026.2 compiler.
+- NEO: `NEOReadDebugKeys=1`, `RenderCompressedBuffersEnabled=0`,
+  `EnableImplicitScaling=0`, `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1`.
 
 ## Run Scripts
 
-### Disagg Prefill/Decode Serving
-
-```bash
-# Launches a GPU prefiller + CPU decoder + toy proxy behind a single OpenAI-compatible
-# endpoint, connected via NixlConnector. The run and evaluation (bench/accuracy) steps
-# are part of it.
-bash disagg_example_nixl.sh
-```
-
-Notes:
-
-- `prefiller_decoder_vllm_launcher.sh prefiller|decoder <model>` is the per-role launcher
-  invoked by `disagg_example_nixl.sh`. The prefiller (`kv_role: kv_producer`) runs with
-  `VLLM_KV_CACHE_LAYOUT="NHD"`; the decoder (`kv_role: kv_consumer`) runs the CPU backend
-  (`VLLM_CPU_KVCACHE_SPACE`, `VLLM_CPU_SGL_KERNEL=1`). Both use `--block-size 64` and
-  `--kv-transfer-config {"kv_connector": "NixlConnector", ...}`.
-- `toy_proxy_server.py` fans requests out to the prefiller then the decoder and stitches
-  the streamed response together; it listens on port 9000 by default.
-- `enforce_handshake_compat: false` in `kv_connector_extra_config` is a plumbing bypass
-  for heterogeneous (GPU prefiller / CPU decoder) layouts.
-- `VLLM_OFFLOAD_KV_CACHE_TO_CPU` (offloading the prefiller's KV cache to host memory) is
-  **not supported yet** with NIXL. If/when it is, `UCX_TLS=tcp,sm,self` and
-  `UCX_MEMTYPE_CACHE=n` would need to be set on both roles so NIXL's one-sided RDMA uses
-  host transports instead of picking a CUDA transport against pinned host memory
-  (`ptrace_scope=0` is required for the `sm`/CMA transport).
-
-### Multi-node TP x PP (Intel GPUs)
+### Multi-node TP x PP
 
 ```bash
 bash serve/tp_multinode_serve.sh                    # TP=16 over 2 nodes
 PP=2 bash serve/tp_multinode_serve.sh               # TP=8 x PP=2 over 2 nodes
 ```
 
-See the header of `serve/tp_multinode_serve.sh` for all knobs.
+See the header of `serve/tp_multinode_serve.sh` for all knobs. Logs, profiles
+and step timings go to `runs/`. To merge per-rank step timings
+(`VLLM_LOG_STEP_TIMINGS=1`):
 
-### Pure GPU/CPU
+```bash
+python tools/merge_timings.py runs/vllm_step_timings_<job>
+```
 
-#### Nvidia/Intel GPU Server side
+### Single node
 
 ```bash
 cd runs && sbatch ../serve/pure_gpu_trial.sh
-```
-
-#### CPU Server side
-
-```bash
-cd runs && sbatch ../serve/pure_cpu_trial.sh
-```
-
-### Evaluation Scripts - Client side
-
-#### For Performance measurement
-
-```bash
-export MODEL="Qwen/Qwen2.5-1.5B-Instruct"
-export INPUT_LEN=8192
-export OUTPUT_LEN=8
-export NUM_PROMPTS=5
-export VLLM_LOGGING_LEVEL=DEBUG 
-# Remove profile at the end if not needed
-$(which vllm) bench serve --port 9000 --seed $(date +%s)         --model $MODEL         --dataset-name random --random-input-len $INPUT_LEN --random-output-len $OUTPUT_LEN         --num-prompts $NUM_PROMPTS --max-concurrency 1 --ignore-eos --profile
-```
-
-#### For accuracy test
-
-```bash
-export MODEL="Qwen/Qwen3-30B-A3B"
-curl -X POST http://localhost:9000/v1/completions -H "Content-Type: application/json" -d '{    "model": "'"$MODEL"'",    "prompt": "Write a rich, vivid, slightly humorous free-verse poem about the craft of software engineering and coding. Describe in detail long nights spent debugging elusive bugs, the glow of multiple monitors, half-finished mugs of cold coffee, and the quiet hum of machines in an almost empty office or home workspace. Show the emotional roller coaster of reading confusing legacy code, adding one more log line, watching stack traces scroll by, and wondering what the previous developer was thinking when they designed this system. Include scenes of collaboration: pair programming sessions, code review comments that are both kind and blunt, whiteboard diagrams that start neat and end as chaotic scribbles, and chat messages full of links to docs, tickets, and pull requests. Mention modern tools and rituals of the craft: version control, feature branches, continuous integration pipelines, flaky tests, deployment scripts, and dashboards that flip from red to green. Contrast the stress of production incidents, paging alerts, and frantic hotfixes with the quiet, satisfying moment when all tests finally pass, the pipeline is green, and the release is tagged. Use concrete imagery that developers recognize, add gentle inside jokes about off by one errors and mysterious race conditions, and keep the overall tone hopeful and affirming. Celebrate the creativity, persistence, and teamwork that make software possible, and end on a note of cautious but genuine optimism about the next refactor, the next big feature, and the next late night that somehow feels worth it.", "max_tokens": 100,    "temperature": 0.7  }'
 ```

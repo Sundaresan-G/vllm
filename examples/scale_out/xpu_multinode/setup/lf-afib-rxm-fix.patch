@@ -1,0 +1,33 @@
+diff --git a/prov/rxm/src/rxm_conn.c b/prov/rxm/src/rxm_conn.c
+index 2cc308c..93a0f9f 100644
+--- a/prov/rxm/src/rxm_conn.c
++++ b/prov/rxm/src/rxm_conn.c
+@@ -796,6 +796,11 @@ rxm_process_connreq(struct rxm_ep *ep, struct rxm_eq_cm_entry *cm_entry)
+ 	memcpy(&peer_addr, cm_entry->info->dest_addr,
+ 	       cm_entry->info->dest_addrlen);
+ 	ofi_addr_set_port(&peer_addr.sa, cm_entry->data.connect.port);
++	/* TEST PATCH: rdma_cm reports AF_IB peers with sib_scope_id 0, but verbs
++	 * names (and so AV entries) carry the IB port number; copy ours so the
++	 * memcmp lookup can find the AV entry. */
++	if (peer_addr.sa.sa_family == AF_IB)
++		peer_addr.sib.sib_scope_id = ep->addr.sib.sib_scope_id;
+ 
+ 	av = container_of(ep->util_ep.av, struct rxm_av, util_av);
+ 	peer = util_get_peer(av, &peer_addr, 0);
+diff --git a/src/common.c b/src/common.c
+index 876c613..434bee7 100644
+--- a/src/common.c
++++ b/src/common.c
+@@ -1017,6 +1017,12 @@ int ofi_addr_cmp(const struct fi_provider *prov, const struct sockaddr *sa1,
+ 		return cmp ? cmp : memcmp(&ofi_sin6_port(sa1),
+ 					  &ofi_sin_port(sa2),
+ 					  sizeof(ofi_sin6_port(sa1)));
++	case AF_IB:	/* TEST PATCH: GID, then service id (port) */
++		cmp = memcmp(ofi_sib_addr(sa1), ofi_sib_addr(sa2),
++			     sizeof(ofi_sib_addr(sa1)));
++		return cmp ? cmp : memcmp(&((const struct ofi_sockaddr_ib *) sa1)->sib_sid,
++					  &((const struct ofi_sockaddr_ib *) sa2)->sib_sid,
++					  sizeof(uint64_t));
+ 	default:
+ 		FI_WARN(prov, FI_LOG_FABRIC, "Invalid address format!\n");
+ 		assert(0);

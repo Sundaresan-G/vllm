@@ -178,7 +178,7 @@ if [[ -n "$GPU_SCHEME" ]]; then
     NUMA_BIND_SERVE_ARGS="--numa-bind --numa-bind-nodes ${node_list[*]}"
 fi
 
-GPU_ENV="vllm_0.28.1rc0+kimi_xpu"
+GPU_ENV=${GPU_ENV:-"vllm_0.28.1rc0+kimi_xpu_src_2026.2"}
 
 CONDA_BASE="/data/nfs_home/sundares/miniforge3"
 RUN_DIR="/data/nfs_home/sundares/vllm/vllm/examples/scale_out/xpu_multinode/runs"
@@ -342,7 +342,7 @@ main() {
 
     cd $RUN_DIR
     source $CONDA_BASE/etc/profile.d/conda.sh
-    conda activate $GPU_ENV
+    conda activate "$GPU_ENV"
 
     # Capture memory baseline before server starts
     while IFS='=:' read -r node free_kb actual_kb cache_kb; do
