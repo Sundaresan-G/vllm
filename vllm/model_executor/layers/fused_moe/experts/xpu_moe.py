@@ -227,7 +227,7 @@ def _get_gather_experts_ext():
             name="xpu_gather_experts_ext",
             cpp_sources=[],
             sycl_sources=_GATHER_EXPERTS_SYCL,
-            extra_sycl_cflags=["-O3", "-std=c++17"],
+            extra_sycl_cflags=["-O3", "-std=c++20"],
             with_sycl=True,
             verbose=False,
             keep_intermediates=False,
