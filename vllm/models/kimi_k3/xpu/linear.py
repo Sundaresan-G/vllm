@@ -128,12 +128,17 @@ class KimiRoutedOutputTransform(nn.Module):
     def __init__(
         self,
         norm: RMSNorm | None,
-        up_proj: ReplicatedLinear,
+        up_proj: ReplicatedLinear | RowParallelLinear,
     ) -> None:
         """Store the optional norm layer and up-projection layer."""
         super().__init__()
         self.norm = norm
         self.up_proj = up_proj
+        # A row-parallel up-proj without its own reduction returns a TP partial
+        # sum; the MoE runner then reduces it together with the shared experts.
+        self.output_is_tp_partial = (
+            isinstance(up_proj, RowParallelLinear) and up_proj.tp_size > 1
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Apply the optional RMSNorm followed by the up-projection."""
@@ -226,30 +231,51 @@ class KimiMoE(nn.Module):
         else:
             self.shared_experts = None
 
-        self.routed_expert_down_proj: ReplicatedLinear | None
+        self.routed_expert_down_proj: ReplicatedLinear | RowParallelLinear | None
         self.routed_expert_norm: RMSNorm | None
-        self.routed_expert_up_proj: ReplicatedLinear | None
+        self.routed_expert_up_proj: ReplicatedLinear | RowParallelLinear | None
         self.routed_output_transform: KimiRoutedOutputTransform | None
         if self.use_latent_moe:
-            self.routed_expert_down_proj = ReplicatedLinear(
-                hidden_size,
-                self.moe_hidden_size,
-                bias=False,
-                quant_config=None,
-                prefix=f"{prefix}.routed_expert_down_proj",
-            )
+            if getattr(config, "shard_latent_moe_down_proj", False):
+                self.routed_expert_down_proj = RowParallelLinear(
+                    hidden_size,
+                    self.moe_hidden_size,
+                    bias=False,
+                    quant_config=None,
+                    input_is_parallel=False,
+                    prefix=f"{prefix}.routed_expert_down_proj",
+                )
+            else:
+                self.routed_expert_down_proj = ReplicatedLinear(
+                    hidden_size,
+                    self.moe_hidden_size,
+                    bias=False,
+                    quant_config=None,
+                    prefix=f"{prefix}.routed_expert_down_proj",
+                )
             self.routed_expert_norm = (
                 RMSNorm(self.moe_hidden_size, eps=config.rms_norm_eps)
                 if self.latent_moe_use_norm
                 else None
             )
-            self.routed_expert_up_proj = ReplicatedLinear(
-                self.moe_hidden_size,
-                hidden_size,
-                bias=False,
-                quant_config=None,
-                prefix=f"{prefix}.routed_expert_up_proj",
-            )
+            if getattr(config, "shard_latent_moe_up_proj", False):
+                self.routed_expert_up_proj = RowParallelLinear(
+                    self.moe_hidden_size,
+                    hidden_size,
+                    bias=False,
+                    quant_config=None,
+                    input_is_parallel=False,
+                    reduce_results=False,
+                    prefix=f"{prefix}.routed_expert_up_proj",
+                )
+            else:
+                self.routed_expert_up_proj = ReplicatedLinear(
+                    self.moe_hidden_size,
+                    hidden_size,
+                    bias=False,
+                    quant_config=None,
+                    prefix=f"{prefix}.routed_expert_up_proj",
+                )
             self.routed_output_transform = KimiRoutedOutputTransform(
                 self.routed_expert_norm,
                 self.routed_expert_up_proj,

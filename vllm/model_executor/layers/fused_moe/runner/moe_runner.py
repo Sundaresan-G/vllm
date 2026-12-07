@@ -763,6 +763,14 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
+        # A TP-sharded output transform turns the reduced latent back into a
+        # partial sum, so shared and routed outputs are reduced together in
+        # _maybe_reduce_final_output.
+        if getattr(self.routed_output_transform, "output_is_tp_partial", False):
+            assert not self.moe_config.is_sequence_parallel
+            assert not self.moe_config.skip_final_all_reduce
+            fused_output_is_reduced = False
+
         # If routed output is already reduced, reduce shared to match.
         # See note above re: the two all-reduce points.
         shared_output = self._maybe_reduce_shared_expert_output(
