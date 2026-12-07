@@ -1,16 +1,79 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import socket
+from typing import Any
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+
+_N3_RANKS_PER_NODE = 8
+
+
+class N3AllReduce:
+    """In-place SUM all_reduce for small payloads (<= 16 KiB) on one or two
+    nodes of 8 GPUs, from the `_n3_torch` extension. Bound to the stream that
+    is current at construction; calls on other streams use the fallback."""
+
+    def __init__(self, cpu_group: ProcessGroup, device: torch.device):
+        import _n3_torch
+
+        self._native: Any = _n3_torch
+        self._cpu_group = cpu_group
+        rank = dist.get_rank(cpu_group)
+        world = dist.get_world_size(cpu_group)
+        local_rank = device.index
+        topology = self._gather((socket.gethostname(), local_rank))
+        hosts = [host for host, _ in topology]
+        if len(set(hosts)) != world // _N3_RANKS_PER_NODE or any(
+            topology[i]
+            != (
+                hosts[i // _N3_RANKS_PER_NODE * _N3_RANKS_PER_NODE],
+                i % _N3_RANKS_PER_NODE,
+            )
+            for i in range(world)
+        ):
+            raise ValueError(
+                f"N3 all_reduce needs blocks of {_N3_RANKS_PER_NODE} ranks per "
+                f"node with local rank == device index, got {topology}"
+            )
+        self.stream = torch.xpu.current_stream(device)
+        self._session = _n3_torch.Session(
+            rank, world, local_rank, device.index, self._gather
+        )
+        dist.barrier(group=cpu_group)
+
+    def _gather(self, value: Any) -> list[Any]:
+        records: list[Any] = [None] * dist.get_world_size(self._cpu_group)
+        dist.all_gather_object(records, value, group=self._cpu_group)
+        return records
+
+    def should_use(self, tensor: torch.Tensor) -> bool:
+        if self._session is None or not self._native.eligible(tensor):
+            return False
+        if torch.xpu.current_stream(tensor.device) != self.stream:
+            logger.warning_once(
+                "N3 all_reduce skipped: current stream is not the bound stream"
+            )
+            return False
+        logger.info_once("N3 all_reduce in use")
+        return True
+
+    def all_reduce(self, tensor: torch.Tensor) -> None:
+        self._native.enqueue(self._session, tensor)
+
+    def close(self) -> None:
+        if self._session is not None:
+            self._session.close(lambda: dist.barrier(group=self._cpu_group))
+            self._session = None
 
 
 class XpuCommunicator(DeviceCommunicatorBase):
@@ -26,6 +89,20 @@ class XpuCommunicator(DeviceCommunicatorBase):
             cpu_group, device, device_group, unique_name, use_all2all=use_all2all
         )
         self.ca_comm: None = None
+        self.n3_comm: N3AllReduce | None = None
+        if (
+            envs.VLLM_XPU_N3_ALLREDUCE
+            and unique_name.startswith("tp")
+            and self.world_size in (_N3_RANKS_PER_NODE, 2 * _N3_RANKS_PER_NODE)
+        ):
+            assert self.device is not None
+            self.n3_comm = N3AllReduce(self.cpu_group, self.device)
+            logger.info(
+                "Using N3 all_reduce for %s (world size %d) on %s",
+                unique_name,
+                self.world_size,
+                self.n3_comm.stream,
+            )
         if self.use_all2all:
             if self.all2all_backend in ("naive", "allgather_reducescatter"):
                 from .all2all import AgRsAll2AllManager
@@ -47,8 +124,27 @@ class XpuCommunicator(DeviceCommunicatorBase):
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         output = input_.clone()
-        dist.all_reduce(output, group=self.device_group)
+        if self.n3_comm is not None and self.n3_comm.should_use(output):
+            self.n3_comm.all_reduce(output)
+            path = "N3"
+        else:
+            dist.all_reduce(output, group=self.device_group)
+            path = "XCCL"
+        if self.n3_comm is not None:
+            logger.debug_once(
+                "%s all_reduce via %s: %d B %s (capturing=%s)",
+                self.unique_name,
+                path,
+                output.nbytes,
+                output.dtype,
+                torch.xpu.is_current_stream_capturing(),
+            )
         return output
+
+    def destroy(self):
+        if self.n3_comm is not None:
+            self.n3_comm.close()
+            self.n3_comm = None
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size

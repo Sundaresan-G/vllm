@@ -1,2 +1,3 @@
 runs/
+n3_allreduce/tmp/
 __pycache__/

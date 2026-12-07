@@ -1628,9 +1628,14 @@ def graph_capture(
     A caller may pass an explicit ``graph_capture_context`` to control the
     stream used (e.g. to capture on the default stream).
     """
-    context = graph_capture_context or GraphCaptureContext(
-        torch.cuda.Stream(device=device)
-    )
+    if graph_capture_context is None:
+        # N3 all_reduce kernels must be captured on the stream they are bound to.
+        n3_comm = getattr(get_tp_group().device_communicator, "n3_comm", None)
+        stream = (
+            n3_comm.stream if n3_comm is not None else torch.cuda.Stream(device=device)
+        )
+        graph_capture_context = GraphCaptureContext(stream)
+    context = graph_capture_context
     with get_tp_group().graph_capture(context), get_pp_group().graph_capture(context):
         yield context
 

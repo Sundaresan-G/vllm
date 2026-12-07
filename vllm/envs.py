@@ -329,6 +329,7 @@ if TYPE_CHECKING:
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
     VLLM_NIXL_EP_MAX_NUM_RANKS: int = 32
     VLLM_XPU_ENABLE_XPU_GRAPH: bool = False
+    VLLM_XPU_N3_ALLREDUCE: bool = False
     VLLM_XPU_FORCE_N_CONTIG_WEIGHT: bool = False
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_MOE_GATHER_OFFLOAD: bool = False
@@ -2233,6 +2234,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_XPU_ENABLE_XPU_GRAPH": lambda: bool(
         int(os.getenv("VLLM_XPU_ENABLE_XPU_GRAPH", "0"))
     ),
+    # Use the N3 all_reduce (`_n3_torch` on PYTHONPATH) for TP all_reduces
+    # of at most 16 KiB on 1 or 2 nodes of 8 XPUs.
+    "VLLM_XPU_N3_ALLREDUCE": lambda: bool(int(os.getenv("VLLM_XPU_N3_ALLREDUCE", "0"))),
     # Force N-contiguous weight layout for all XPU unquantized linears.
     "VLLM_XPU_FORCE_N_CONTIG_WEIGHT": lambda: bool(
         int(os.getenv("VLLM_XPU_FORCE_N_CONTIG_WEIGHT", "0"))

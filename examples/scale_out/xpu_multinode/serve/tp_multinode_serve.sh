@@ -44,6 +44,8 @@
 # VERIFY=1 (default 0): before the benchmark, node 0 sends a few fixed chat
 # prompts (temperature 0, VERIFY_MAX_TOKENS, default 512) and writes prompt +
 # response to verify_<tag>_n<nodes>_<job>.log, as a sanity check with real weights.
+# N3_ALLREDUCE=1 (default 0): TP all_reduces of at most 16 KiB use the N3
+# kernel (_n3_torch in N3_BUILD_DIR, built by ../n3_allreduce/build_torch.sh).
 # PIN_MODE (default cores): CPU placement of the GPU workers and the oneCCL
 # worker/proxy thread (CCL_WORKER_AFFINITY). The allowed physical cores of
 # each NUMA node (sysfs) are split evenly among the node's GPUs; the last core
@@ -86,6 +88,7 @@ CPU_OFFLOAD_PARAMS=${CPU_OFFLOAD_PARAMS:-experts}
 DUMMY_WEIGHTS=${DUMMY_WEIGHTS:-1}
 NUM_LAYERS=${NUM_LAYERS:-0}
 MIN_MOE_INTER=${MIN_MOE_INTER:-192}
+N3_ALLREDUCE=${N3_ALLREDUCE:-0}
 NUMA_WATCH=${NUMA_WATCH:-60}
 USE_NVTOP=${USE_NVTOP:-1}
 HANG_DUMP=${HANG_DUMP:-0}
@@ -105,13 +108,15 @@ CONDA_BASE=${CONDA_BASE:-"/data/nfs_home/sundares/miniforge3"}
 SCRIPT_DIR=${SCRIPT_DIR:-"/data/nfs_home/sundares/vllm/vllm/examples/scale_out/xpu_multinode/serve"}
 SELF="${SCRIPT_DIR}/tp_multinode_serve.sh"
 RUN_DIR=${RUN_DIR:-"${SCRIPT_DIR%/*}/runs"}
+N3_BUILD_DIR=${N3_BUILD_DIR:-"${SCRIPT_DIR%/*}/n3_allreduce/tmp/torch"}
 PARTITION=${PARTITION:-bmtxb70}
 NODELIST=${NODELIST:-}  # optional sbatch --nodelist, e.g. pcl-kini04
 
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
     export GPN NNODES PP GPU_IDS MODEL INPUT_LEN OUTPUT_LEN NUM_PROMPTS \
         MAX_CONCURRENCY CPU_OFFLOAD_GB CPU_OFFLOAD_PARAMS DUMMY_WEIGHTS \
-        NUM_LAYERS MIN_MOE_INTER GPU_ENV CONDA_BASE SCRIPT_DIR RUN_DIR MASTER_PORT \
+        NUM_LAYERS MIN_MOE_INTER N3_ALLREDUCE N3_BUILD_DIR \
+        GPU_ENV CONDA_BASE SCRIPT_DIR RUN_DIR MASTER_PORT \
         NUMA_WATCH USE_NVTOP HANG_DUMP DEBUGPY TRACE PROFILE CCL_LAUNCHER PIN_MODE \
         MAX_MODEL_LEN NUM_GPU_BLOCKS VERIFY VERIFY_MAX_TOKENS GPU_MEM_UTIL
     mkdir -p "$RUN_DIR"
@@ -247,6 +252,8 @@ PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:0 \
 TRITON_DEFAULT_BACKEND=intel"
 [[ "${VLLM_LOG_STEP_TIMINGS:-0}" == "1" ]] && SERVE_ENV+=" VLLM_LOG_STEP_TIMINGS=1 \
 VLLM_STEP_TIMING_LOG_DIR=${VLLM_STEP_TIMING_LOG_DIR:-${RUN_DIR}/vllm_step_timings_${SLURM_JOB_ID}}"
+[[ "$N3_ALLREDUCE" == "1" ]] && SERVE_ENV+=" VLLM_XPU_N3_ALLREDUCE=1 \
+N3_ALLOW_PIDFD=1 PYTHONPATH=${N3_BUILD_DIR}\${PYTHONPATH:+:\$PYTHONPATH}"
 [[ "$TRACE" == "1" ]] && SERVE_ENV+=" SYCL_UR_TRACE=2 CCL_LOG_LEVEL=info \
 stdbuf -oL -eL"
 
